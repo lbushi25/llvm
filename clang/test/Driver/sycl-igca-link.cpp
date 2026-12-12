@@ -47,7 +47,7 @@
 // DIFFERENT-DEVICES-DAG: llvm-link" --suppress-warnings [[UH]] -o
 // DIFFERENT-DEVICES-DAG: ocloc" {{.*}}-device mtl-h,mtl-u -output [[BIN_UH:[^ ]*]] -file
 // DIFFERENT-DEVICES-DAG: ocloc" {{.*}}-device mtl-u -output [[BIN_U:[^ ]*]] -file
-// DIFFERENT-DEVICES:      ocloc" concat [[BIN_U]] [[BIN_UH]] -out
+// DIFFERENT-DEVICES:      ocloc" concat [[BIN_UH]] [[BIN_U]] -out
 // DIFFERENT-DEVICES-NEXT: offload-wrapper:
 
 /// --no-offload-embed-virtual-arch drops the SPIR-V from the ocloc output.

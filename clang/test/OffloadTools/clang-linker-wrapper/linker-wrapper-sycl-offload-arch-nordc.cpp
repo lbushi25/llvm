@@ -7,22 +7,28 @@
 // RUN: llvm-as %t/resolved.ll -o %t/resolved.bc
 // RUN: llvm-as %t/unresolved.ll -o %t/unresolved.bc
 // RUN: llvm-as %t/two-kernels.ll -o %t/two-kernels.bc
+// RUN: llvm-as %t/bf16.ll -o %t/bf16.bc
+// RUN: mkdir -p %t/lib
+// RUN: llvm-as %t/bf16-lib.ll -o %t/lib/libsycl-fallback-bfloat16.bc
+// RUN: llvm-as %t/bf16-lib.ll -o %t/lib/libsycl-native-bfloat16.bc
 // RUN: chmod +x %t/ocloc
 
 // The device images of every IGCA target are processed separately and the
 // images which define the same kernels are concatenated into an uber-module.
 // Undefined symbols are errors because the device code is fully linked.
 // RUN: llvm-offload-binary -o %t/multi.pack \
-// RUN:   --image=file=%t/resolved.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl \
+// RUN:   --image=file=%t/resolved.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl,code=xe-mtl-u \
 // RUN:   --image=file=%t/resolved.bc,triple=spir64-unknown-unknown,arch=igca_20ca,kind=sycl,code=xe-pvc
 // RUN: clang-linker-wrapper --dry-run --no-sycl-rdc --ocloc-path=%t \
 // RUN:   --host-triple=x86_64-unknown-linux-gnu --linker-path=/usr/bin/ld \
 // RUN:   %t/multi.pack -o %t/a.out 2>&1 | FileCheck %s --check-prefix=WRAP
 // WRAP-DAG: sycl-post-link{{.*}} -undefined-symbols-are-errors {{.*}}igca_20ca{{.*}}.bc
 // WRAP-DAG: sycl-post-link{{.*}} -undefined-symbols-are-errors {{.*}}igca_30r{{.*}}.bc
-// WRAP-DAG: llvm-spirv{{.*}} -o [[SPV0:.*\.spv]]
-// WRAP-DAG: llvm-spirv{{.*}} -o [[SPV1:.*\.spv]]
-// WRAP: "{{.*}}ocloc" concat {{.*}}.out {{.*}}.spv -out [[UBER:.*\.sycl\.uber.*\.bin]]
+// WRAP-DAG: llvm-spirv{{.*}} --spirv-igca-target=igca_20ca -o [[SPV0:[^ ]*\.spv]]
+// WRAP-DAG: ocloc" {{.*}}-device pvc -output [[BIN0:[^ ]*]] -file [[SPV0]]
+// WRAP-DAG: llvm-spirv{{.*}} --spirv-igca-target=igca_30r -o [[SPV1:[^ ]*\.spv]]
+// WRAP-DAG: ocloc" {{.*}}-device mtl-u -output [[BIN1:[^ ]*]] -file [[SPV1]]
+// WRAP: "{{.*}}ocloc" concat [[BIN0]] [[BIN1]] -out [[UBER:.*\.sycl\.uber.*\.bin]]
 // WRAP-NOT: ocloc
 // WRAP-NEXT: offload-wrapper: output: [[WRAPPER:.*\.bc]], input: [[UBER]]
 // WRAP-NEXT: clang"{{.*}} -c -o [[OBJ:.*\.o]] [[WRAPPER]]
@@ -32,7 +38,7 @@
 // RUN: clang-linker-wrapper --dry-run --no-sycl-rdc --emit-fatbin-only \
 // RUN:   --ocloc-path=%t --linker-path=/usr/bin/ld \
 // RUN:   %t/multi.pack -o %t/multi.fatbin 2>&1 | FileCheck %s --check-prefix=FATBIN
-// FATBIN: "{{.*}}ocloc" concat {{.*}}.out {{.*}}.spv -out {{.*}}.sycl.uber{{.*}}.bin
+// FATBIN: "{{.*}}ocloc" concat {{.*}}.out {{.*}}.out -out {{.*}}.sycl.uber{{.*}}.bin
 // FATBIN-NOT: offload-wrapper
 // FATBIN-NOT: "/usr/bin/ld"
 // RUN: llvm-objdump --offloading %t/multi.fatbin | FileCheck %s --check-prefix=CONTAINER
@@ -77,14 +83,15 @@
 // NO-ERRORS-NOT: -undefined-symbols-are-errors
 
 // With per-kernel split, every uber-module holds the images of one kernel.
-// The stub ocloc concatenates its inputs.
+// The stub ocloc copies its input when it compiles
+// and concatenates its inputs for `ocloc concat`.
 // RUN: llvm-offload-binary -o %t/split.pack \
-// RUN:   --image=file=%t/two-kernels.bc,triple=spir64-unknown-unknown,arch=igca_20ca,kind=sycl \
-// RUN:   --image=file=%t/two-kernels.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl
+// RUN:   --image=file=%t/two-kernels.bc,triple=spir64-unknown-unknown,arch=igca_20ca,kind=sycl,code=xe-pvc \
+// RUN:   --image=file=%t/two-kernels.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl,code=xe-mtl-u
 // RUN: clang-linker-wrapper --no-sycl-rdc --emit-fatbin-only --ocloc-path=%t \
 // RUN:   --sycl-post-link-options=-split=kernel --linker-path=/usr/bin/ld \
 // RUN:   %t/split.pack -o %t/split.fatbin 2>&1 | FileCheck %s --check-prefix=SPLIT
-// SPLIT-COUNT-2: ocloc-stub: concat {{.*}}.spv {{.*}}.spv -out {{.*}}.bin
+// SPLIT-COUNT-2: ocloc-stub: concat {{.*}}.out {{.*}}.out -out {{.*}}.bin
 // SPLIT-NOT: ocloc-stub
 // RUN: llvm-objdump --offloading %t/split.fatbin | FileCheck %s --check-prefix=SPLIT-CONTAINER
 // SPLIT-CONTAINER-COUNT-2: producer sycl
@@ -95,18 +102,31 @@
 // concatenated into an uber-module, while the kernels defined only by
 // igca_30r are kept in their own image.
 // RUN: llvm-offload-binary -o %t/slices.pack \
-// RUN:   --image=file=%t/resolved.bc,triple=spir64-unknown-unknown,arch=igca_20ca,kind=sycl \
-// RUN:   --image=file=%t/resolved.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl \
-// RUN:   --image=file=%t/two-kernels.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl
+// RUN:   --image=file=%t/resolved.bc,triple=spir64-unknown-unknown,arch=igca_20ca,kind=sycl,code=xe-pvc \
+// RUN:   --image=file=%t/resolved.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl,code=xe-mtl-u \
+// RUN:   --image=file=%t/two-kernels.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl,code=xe-mtl-u
 // RUN: clang-linker-wrapper --no-sycl-rdc --emit-fatbin-only --ocloc-path=%t \
 // RUN:   --linker-path=/usr/bin/ld %t/slices.pack -o %t/slices.fatbin 2>&1 \
 // RUN:   | FileCheck %s --check-prefix=SLICES
-// SLICES: ocloc-stub: concat {{.*}}.spv {{.*}}.spv -out {{.*}}.bin
+// SLICES: ocloc-stub: concat {{.*}}.out {{.*}}.out -out {{.*}}.bin
 // SLICES-NOT: ocloc-stub
 // RUN: llvm-objdump --offloading %t/slices.fatbin \
 // RUN:   | FileCheck %s --check-prefix=SLICES-CONTAINER
 // SLICES-CONTAINER-COUNT-2: producer sycl
 // SLICES-CONTAINER-NOT: OFFLOADING IMAGE
+
+// The fallback and native bfloat16 device libraries are separate images which
+// define no kernels. They are kept next to the image with the kernel.
+// RUN: llvm-offload-binary -o %t/bf16.pack \
+// RUN:   --image=file=%t/bf16.bc,triple=spir64-unknown-unknown,arch=igca_20ca,kind=sycl
+// RUN: clang-linker-wrapper --no-sycl-rdc --emit-fatbin-only --ocloc-path=%t \
+// RUN:   --sycl-device-library-location=%t/lib --linker-path=/usr/bin/ld \
+// RUN:   %t/bf16.pack -o %t/bf16.fatbin 2>&1 | FileCheck %s --allow-empty --check-prefix=BF16
+// BF16-NOT: ocloc-stub
+// RUN: llvm-objdump --offloading %t/bf16.fatbin \
+// RUN:   | FileCheck %s --check-prefix=BF16-CONTAINER
+// BF16-CONTAINER-COUNT-3: producer sycl
+// BF16-CONTAINER-NOT: OFFLOADING IMAGE
 
 //--- resolved.ll
 target triple = "spir64-unknown-unknown"
@@ -147,10 +167,38 @@ define spir_kernel void @kernel2() #0 {
 
 attributes #0 = { "sycl-module-id"="two-kernels.cpp" }
 
+//--- bf16.ll
+target triple = "spir64-unknown-unknown"
+
+declare spir_func zeroext i16 @__devicelib_ConvertFToBF16INTEL(ptr addrspace(4))
+
+define spir_kernel void @kernel(ptr addrspace(4) %p) {
+  %bf = call spir_func zeroext i16 @__devicelib_ConvertFToBF16INTEL(ptr addrspace(4) %p)
+  ret void
+}
+
+//--- bf16-lib.ll
+target triple = "spir64-unknown-unknown"
+
+define spir_func zeroext i16 @__devicelib_ConvertFToBF16INTEL(ptr addrspace(4) %p) {
+  ret i16 0
+}
+
 //--- ocloc
 #!/bin/sh
 echo "ocloc-stub: $*" >&2
-shift
-inputs=""
-while [ "$1" != "-out" ]; do inputs="$inputs $1"; shift; done
-cat $inputs > "$2"
+if [ "$1" = concat ]; then
+  shift
+  inputs=""
+  while [ "$1" != "-out" ]; do inputs="$inputs $1"; shift; done
+  cat $inputs > "$2"
+  exit 0
+fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -output) output="$2"; shift ;;
+    -file) input="$2"; shift ;;
+  esac
+  shift
+done
+cp "$input" "$output"
