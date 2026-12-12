@@ -2685,8 +2685,6 @@ struct IGCATarget {
   std::vector<std::vector<std::string>> EntryPoints;
   /// Whether each linked module defines entry points which are left out.
   std::vector<bool> HasUnsupportedEntryPoints;
-  /// The device images produced for the target.
-  std::vector<module_split::SplitModule> Modules;
 };
 
 /// A vertical slice of the device code: the entry points which are defined by
@@ -2696,6 +2694,14 @@ struct IGCASlice {
   /// order.
   SmallVector<size_t> Targets;
   std::vector<StringRef> EntryPoints;
+  /// For every IGCA target in Targets, the modules which define the entry
+  /// points of the slice and no other entry points. In "no-rdc" mode there is
+  /// one module for every translation unit which defines entry points of the
+  /// slice, the translation units are not linked together.
+  std::vector<std::vector<StringRef>> Modules;
+  /// For every IGCA target in Targets, the device images produced from its
+  /// modules.
+  std::vector<std::vector<module_split::SplitModule>> Images;
 };
 
 /// The vertical slices of the device code of all IGCA targets.
@@ -2761,8 +2767,22 @@ collectEntryPoints(StringRef File, bool EmitOnlyKernelsAsEntryPoints,
 /// Organizes the entry points of all IGCA targets in \p Targets into vertical
 /// slices, such that every IGCA target of a slice defines all the entry points
 /// of the slice. There is exactly one slice when all the IGCA targets define
-/// the same entry points.
+/// the same entry points. The modules of the slices are assigned by
+/// assignIGCASliceModules.
 static IGCASlices computeIGCASlices(ArrayRef<IGCATarget> Targets) {
+  IGCASlices Result;
+
+  // The entry points are unknown in a dry run, so all the device code forms a
+  // single slice.
+  if (DryRun) {
+    IGCASlice &Slice = Result.Slices.emplace_back();
+    Slice.Targets = llvm::to_vector(llvm::seq<size_t>(0, Targets.size()));
+    for (const IGCATarget &Target : Targets)
+      Slice.Modules.push_back(Target.LinkedModules);
+    Slice.Images.resize(Targets.size());
+    return Result;
+  }
+
   // Find the IGCA targets which define each entry point. The targets are
   // visited in order, so the indices are sorted.
   StringMap<SmallVector<size_t>> DefiningTargets;
@@ -2781,13 +2801,16 @@ static IGCASlices computeIGCASlices(ArrayRef<IGCATarget> Targets) {
     Entries.emplace_back(Entry.second, Entry.first());
   llvm::sort(Entries);
 
-  IGCASlices Result;
   for (auto [Indices, Name] : Entries) {
     if (Result.Slices.empty() ||
         ArrayRef(Result.Slices.back().Targets) != Indices)
-      Result.Slices.push_back({SmallVector<size_t>(Indices), {}});
+      Result.Slices.push_back({SmallVector<size_t>(Indices), {}, {}, {}});
     Result.Slices.back().EntryPoints.push_back(Name);
     Result.SliceOf[Name] = Result.Slices.size() - 1;
+  }
+  for (IGCASlice &Slice : Result.Slices) {
+    Slice.Modules.resize(Slice.Targets.size());
+    Slice.Images.resize(Slice.Targets.size());
   }
   return Result;
 }
@@ -2845,16 +2868,20 @@ static Expected<StringRef> extractIGCASlice(StringRef File,
   return *OutputFileOrErr;
 }
 
-/// Splits the linked modules of \p Target along the boundaries of the
-/// vertical slices in \p Slices. The entry points which the Intel GPU of the
-/// target does not support are removed. A module whose entry points all belong
-/// to the same slice and are all supported is kept as is.
-///
-/// \returns The list of modules, each defining the entry points of a single
-/// slice.
-static Expected<std::vector<StringRef>>
-splitIGCATargetBySlices(const IGCATarget &Target, const IGCASlices &Slices) {
-  std::vector<StringRef> Modules;
+/// Assigns the linked modules of the IGCA target \p TargetIndex in \p Targets
+/// to the slices in \p Slices which their entry points belong to. The entry
+/// points which the Intel GPU of the target does not support are removed. A
+/// module whose entry points all belong to the same slice and are all
+/// supported is assigned as is, the others are split along the boundaries of
+/// the slices. The linked modules are visited in order, so the modules of
+/// every slice are in the same order for all of its IGCA targets.
+static Error assignIGCASliceModules(ArrayRef<IGCATarget> Targets,
+                                    size_t TargetIndex, IGCASlices &Slices) {
+  // The modules of a dry run are assigned by computeIGCASlices.
+  if (DryRun)
+    return Error::success();
+
+  const IGCATarget &Target = Targets[TargetIndex];
   for (auto [File, EntryPoints, HasUnsupported] :
        llvm::zip_equal(Target.LinkedModules, Target.EntryPoints,
                        Target.HasUnsupportedEntryPoints)) {
@@ -2862,19 +2889,22 @@ splitIGCATargetBySlices(const IGCATarget &Target, const IGCASlices &Slices) {
     for (const std::string &Name : EntryPoints)
       SliceEntryPoints[Slices.SliceOf.lookup(Name)].push_back(Name);
 
-    if (SliceEntryPoints.size() <= 1 && !HasUnsupported) {
-      Modules.push_back(File);
-      continue;
-    }
     for (const auto &[SliceIndex, Names] : SliceEntryPoints) {
+      IGCASlice &Slice = Slices.Slices[SliceIndex];
+      size_t Position =
+          llvm::find(Slice.Targets, TargetIndex) - Slice.Targets.begin();
+      if (SliceEntryPoints.size() == 1 && !HasUnsupported) {
+        Slice.Modules[Position].push_back(File);
+        continue;
+      }
       Expected<StringRef> SliceFileOrErr = extractIGCASlice(
           File, Names, SliceIndex, Target.EmitOnlyKernelsAsEntryPoints);
       if (!SliceFileOrErr)
         return SliceFileOrErr.takeError();
-      Modules.push_back(*SliceFileOrErr);
+      Slice.Modules[Position].push_back(*SliceFileOrErr);
     }
   }
-  return Modules;
+  return Error::success();
 }
 
 /// Returns true if \p A and \p B hold the same property sets with the same
@@ -2898,10 +2928,10 @@ static bool haveSameProperties(const util::PropertySetRegistry &A,
   return true;
 }
 
-/// Combines the device images of the IGCA targets in \p Targets into
-/// uber-modules. The images which define the same set of kernels, one from
-/// each IGCA target of their vertical slice in \p Slices, are concatenated via
-/// `ocloc concat`. Their properties are folded with
+/// Combines the device images of the slices in \p Slices into uber-modules.
+/// The IGCA targets of a slice, from \p Targets, compile the same entry points,
+/// so their images correspond one to one and the images at the same position
+/// are concatenated via `ocloc concat`. Their properties are folded with
 /// sycl_post_link::foldPerTargetProperties, so that the properties which differ
 /// between the IGCA targets are kept per target. The archs of the IGCA targets
 /// of every uber-module, joined with commas in the order of \p Targets, are
@@ -2909,120 +2939,88 @@ static bool haveSameProperties(const util::PropertySetRegistry &A,
 ///
 /// \returns The list of uber-modules.
 static Expected<std::vector<module_split::SplitModule>>
-createIGCAUberModules(MutableArrayRef<IGCATarget> Targets,
-                      const IGCASlices &Slices, const ArgList &Args,
+createIGCAUberModules(ArrayRef<IGCATarget> Targets,
+                      MutableArrayRef<IGCASlice> Slices, const ArgList &Args,
                       std::vector<std::string> &UberModuleArchs) {
-  // Group the images of all targets by the set of kernels they define.
-  StringMap<size_t> GroupIndex;
-  SmallVector<SmallVector<std::pair<size_t, module_split::SplitModule *>>>
-      Groups;
-  SmallVector<StringRef> GroupKernels;
-  for (auto [I, Target] : llvm::enumerate(Targets)) {
-    // Images without kernels, e.g. the fallback and native bfloat16 device
-    // libraries, are grouped by their order among the images of the target
-    // which define no kernels. Kernel names contain no newlines, so these
-    // keys cannot clash with the keys of the images with kernels.
-    size_t NumImagesWithoutKernels = 0;
-    for (module_split::SplitModule &SM : Target.Modules) {
-      SmallVector<StringRef> Symbols;
-      StringRef(SM.Symbols)
-          .split(Symbols, '\n', /*MaxSplit=*/-1,
-                 /*KeepEmpty=*/false);
-      llvm::sort(Symbols);
-      std::string Key = Symbols.empty()
-                            ? "\n" + std::to_string(NumImagesWithoutKernels++)
-                            : llvm::join(Symbols, "\n");
-      auto [It, Inserted] = GroupIndex.try_emplace(Key, Groups.size());
-      if (Inserted) {
-        Groups.emplace_back();
-        GroupKernels.push_back(Symbols.empty() ? StringRef() : Symbols.front());
-      }
-      Groups[It->second].emplace_back(I, &SM);
-    }
-  }
-
-  // Every IGCA target of a slice must provide exactly one image for each set
-  // of kernels of the slice. The slices are unknown for the images whose
-  // kernels were not seen when they were computed, e.g. in a dry run, so all
-  // IGCA targets are expected to provide these images.
-  SmallVector<size_t> AllTargets =
-      llvm::to_vector(llvm::seq<size_t>(0, Targets.size()));
   std::vector<module_split::SplitModule> UberModules;
-  for (auto [Group, Kernel] : llvm::zip_equal(Groups, GroupKernels)) {
-    auto SliceIt = Slices.SliceOf.find(Kernel);
-    ArrayRef<size_t> ExpectedTargets =
-        SliceIt == Slices.SliceOf.end()
-            ? ArrayRef<size_t>(AllTargets)
-            : ArrayRef<size_t>(Slices.Slices[SliceIt->second].Targets);
-    SmallVector<size_t> GroupTargets;
-    for (auto &[TargetIndex, SM] : Group)
-      GroupTargets.push_back(TargetIndex);
-    if (ArrayRef(GroupTargets) != ExpectedTargets)
-      return createStringError(
-          "device images of IGCA targets do not define the same kernels");
+  for (IGCASlice &Slice : Slices) {
+    // The post-link processing splits the modules of all IGCA targets of a
+    // slice in the same way, unless they differ in more than their target.
+    std::vector<module_split::SplitModule> &FirstImages = Slice.Images.front();
+    for (ArrayRef<module_split::SplitModule> Images : drop_begin(Slice.Images))
+      if (Images.size() != FirstImages.size() ||
+          llvm::any_of(llvm::zip_equal(Images, FirstImages), [](auto Pair) {
+            return std::get<0>(Pair).Symbols != std::get<1>(Pair).Symbols;
+          }))
+        return createStringError(
+            "device images of IGCA targets do not define the same kernels");
 
     // IGCA targets with the same arch but different Intel GPUs give the arch
     // once.
     SmallVector<StringRef> Archs;
-    for (size_t TargetIndex : GroupTargets)
+    for (size_t TargetIndex : Slice.Targets)
       if (Archs.empty() || Archs.back() != Targets[TargetIndex].Arch)
         Archs.push_back(Targets[TargetIndex].Arch);
-    UberModuleArchs.push_back(llvm::join(Archs, ","));
+    std::string SliceArchs = llvm::join(Archs, ",");
 
-    module_split::SplitModule &UberModule =
-        UberModules.emplace_back(std::move(*Group.front().second));
-    if (Group.size() == 1)
-      continue;
+    for (size_t I = 0, E = FirstImages.size(); I != E; ++I) {
+      UberModuleArchs.push_back(SliceArchs);
+      module_split::SplitModule &UberModule =
+          UberModules.emplace_back(std::move(FirstImages[I]));
+      if (Slice.Images.size() == 1)
+        continue;
 
-    // Level Zero selects the sub-module for the device, so the uber-module is
-    // not restricted to the Intel GPU of any of them.
-    SmallVector<util::PropertySetRegistry *> GroupProps = {
-        &UberModule.Properties};
-    for (const auto &[TargetIndex, SM] : drop_begin(Group))
-      GroupProps.push_back(&SM->Properties);
-    for (util::PropertySetRegistry *Props : GroupProps)
-      Props->remove(util::PropertySetRegistry::SYCL_DEVICE_REQUIREMENTS,
-                    "compile_target");
+      // Level Zero selects the sub-module for the device, so the uber-module
+      // is not restricted to the Intel GPU of any of them.
+      SmallVector<util::PropertySetRegistry *> ImageProps = {
+          &UberModule.Properties};
+      for (MutableArrayRef<module_split::SplitModule> Images :
+           drop_begin(Slice.Images))
+        ImageProps.push_back(&Images[I].Properties);
+      for (util::PropertySetRegistry *Props : ImageProps)
+        Props->remove(util::PropertySetRegistry::SYCL_DEVICE_REQUIREMENTS,
+                      "compile_target");
 
-    // The per-target property sets are named after the arch, so the IGCA
-    // targets with the same arch but different Intel GPUs must agree on their
-    // properties.
-    // TODO: Name the per-target sets so that such IGCA targets can differ,
-    // e.g. when kernels are left out for one of their Intel GPUs.
-    SmallVector<sycl_post_link::PerTargetPropertySets> PropsPerTarget;
-    for (auto [TargetIndex, Props] :
-         llvm::zip_equal(GroupTargets, GroupProps)) {
-      StringRef Arch = Targets[TargetIndex].Arch;
-      auto *It = llvm::find_if(PropsPerTarget, [&](const auto &P) {
-        return P.Target == Arch;
-      });
-      if (It == PropsPerTarget.end())
-        PropsPerTarget.push_back({Arch, Props});
-      else if (!haveSameProperties(*It->Props, *Props))
-        return createStringError(
-            "device images of IGCA targets with the arch '" + Arch +
-            "' have different properties");
+      // The per-target property sets are named after the arch, so the IGCA
+      // targets with the same arch but different Intel GPUs must agree on
+      // their properties.
+      // TODO: Name the per-target sets so that such IGCA targets can differ,
+      // e.g. when kernels are left out for one of their Intel GPUs.
+      SmallVector<sycl_post_link::PerTargetPropertySets> PropsPerTarget;
+      for (auto [TargetIndex, Props] :
+           llvm::zip_equal(Slice.Targets, ImageProps)) {
+        StringRef Arch = Targets[TargetIndex].Arch;
+        auto *It = llvm::find_if(
+            PropsPerTarget, [&](const auto &P) { return P.Target == Arch; });
+        if (It == PropsPerTarget.end())
+          PropsPerTarget.push_back({Arch, Props});
+        else if (!haveSameProperties(*It->Props, *Props))
+          return createStringError(
+              "device images of IGCA targets with the arch '" + Arch +
+              "' have different properties");
+      }
+      UberModule.Properties =
+          sycl_post_link::foldPerTargetProperties(PropsPerTarget);
+
+      Expected<std::string> OclocPath = findOcloc(Args);
+      if (!OclocPath)
+        return OclocPath.takeError();
+      auto OutputFileOrErr = createOutputFile(
+          sys::path::filename(ExecutableName) + ".sycl.uber", "bin");
+      if (!OutputFileOrErr)
+        return OutputFileOrErr.takeError();
+
+      SmallVector<StringRef, 8> CmdArgs = {*OclocPath, "concat",
+                                           UberModule.ModuleFilePath};
+      for (ArrayRef<module_split::SplitModule> Images :
+           drop_begin(Slice.Images))
+        CmdArgs.push_back(Images[I].ModuleFilePath);
+      CmdArgs.push_back("-out");
+      CmdArgs.push_back(*OutputFileOrErr);
+      if (Error Err = executeCommands(*OclocPath, CmdArgs))
+        return std::move(Err);
+      UberModule.ModuleFilePath = *OutputFileOrErr;
     }
-    UberModule.Properties =
-        sycl_post_link::foldPerTargetProperties(PropsPerTarget);
-
-    Expected<std::string> OclocPath = findOcloc(Args);
-    if (!OclocPath)
-      return OclocPath.takeError();
-    auto OutputFileOrErr = createOutputFile(
-        sys::path::filename(ExecutableName) + ".sycl.uber", "bin");
-    if (!OutputFileOrErr)
-      return OutputFileOrErr.takeError();
-
-    SmallVector<StringRef, 8> CmdArgs = {*OclocPath, "concat",
-                                         UberModule.ModuleFilePath};
-    for (const auto &[TargetIndex, SM] : drop_begin(Group))
-      CmdArgs.push_back(SM->ModuleFilePath);
-    CmdArgs.push_back("-out");
-    CmdArgs.push_back(*OutputFileOrErr);
-    if (Error Err = executeCommands(*OclocPath, CmdArgs))
-      return std::move(Err);
-    UberModule.ModuleFilePath = *OutputFileOrErr;
   }
   return std::move(UberModules);
 }
@@ -4175,12 +4173,26 @@ linkAndWrapDeviceFiles(ArrayRef<SmallVector<OffloadFile>> LinkerInputFiles,
                         std::make_tuple(StringRef(B.Arch), StringRef(B.Code),
                                         B.Triple.str());
                });
-    const sycl::IGCASlices Slices = sycl::computeIGCASlices(IGCATargets);
+    sycl::IGCASlices Slices = sycl::computeIGCASlices(IGCATargets);
 
-    // Split the device code of every target into its vertical slices, then
-    // finalize each slice.
+    // Split the device code of every target into its vertical slices.
     Err = parallelForEachError(
-        IGCATargets, [&](sycl::IGCATarget &Target) -> Error {
+        llvm::seq<size_t>(0, IGCATargets.size()), [&](size_t I) -> Error {
+          return sycl::assignIGCASliceModules(IGCATargets, I, Slices);
+        });
+    if (Err)
+      return std::move(Err);
+
+    // Finalize the modules of every target of every slice.
+    SmallVector<std::pair<size_t, size_t>> SliceTargets;
+    for (auto [I, Slice] : llvm::enumerate(Slices.Slices))
+      for (size_t Position : llvm::seq<size_t>(0, Slice.Targets.size()))
+        SliceTargets.emplace_back(I, Position);
+    Err = parallelForEachError(
+        SliceTargets, [&](std::pair<size_t, size_t> SliceTarget) -> Error {
+          auto [SliceIndex, Position] = SliceTarget;
+          sycl::IGCASlice &Slice = Slices.Slices[SliceIndex];
+          const sycl::IGCATarget &Target = IGCATargets[Slice.Targets[Position]];
           const OptTable &Tbl = getOptTable();
           BumpPtrAllocator Alloc;
           StringSaver Saver(Alloc);
@@ -4190,21 +4202,17 @@ linkAndWrapDeviceFiles(ArrayRef<SmallVector<OffloadFile>> LinkerInputFiles,
               });
           auto LinkerArgs = getLinkerArgs(Target.Input, BaseArgs, OFK_SYCL);
 
-          Expected<std::vector<StringRef>> SliceModulesOrErr =
-              sycl::splitIGCATargetBySlices(Target, Slices);
-          if (!SliceModulesOrErr)
-            return SliceModulesOrErr.takeError();
-
-          Expected<std::vector<module_split::SplitModule>> ModulesOrErr =
+          Expected<std::vector<module_split::SplitModule>> ImagesOrErr =
               sycl::postLinkSYCLDeviceModules(
-                  *SliceModulesOrErr, LinkerArgs, Target.CompileLinkOptions,
-                  Target.AOTDeviceArgs, [&](StringRef ImagePath) {
+                  Slice.Modules[Position], LinkerArgs,
+                  Target.CompileLinkOptions, Target.AOTDeviceArgs,
+                  [&](StringRef ImagePath) {
                     std::scoped_lock<decltype(ImageMtx)> Guard(ImageMtx);
                     WrappedOutput.push_back(ImagePath);
                   });
-          if (!ModulesOrErr)
-            return ModulesOrErr.takeError();
-          Target.Modules = std::move(*ModulesOrErr);
+          if (!ImagesOrErr)
+            return ImagesOrErr.takeError();
+          Slice.Images[Position] = std::move(*ImagesOrErr);
           return Error::success();
         });
     if (Err)
@@ -4212,7 +4220,7 @@ linkAndWrapDeviceFiles(ArrayRef<SmallVector<OffloadFile>> LinkerInputFiles,
 
     std::vector<std::string> UberModuleArchs;
     Expected<std::vector<module_split::SplitModule>> UberModulesOrErr =
-        sycl::createIGCAUberModules(IGCATargets, Slices, Args,
+        sycl::createIGCAUberModules(IGCATargets, Slices.Slices, Args,
                                     UberModuleArchs);
     if (!UberModulesOrErr)
       return UberModulesOrErr.takeError();
