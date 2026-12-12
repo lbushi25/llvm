@@ -36,6 +36,8 @@
 // WRAP-NEXT: "/usr/bin/ld" {{.*}}[[OBJ]]
 
 // With --emit-fatbin-only the uber-modules are stored in the output container.
+// The arch of an uber-module lists its IGCA targets in sorted order, whatever
+// the order of the input images.
 // RUN: clang-linker-wrapper --dry-run --no-sycl-rdc --emit-fatbin-only \
 // RUN:   --ocloc-path=%t --linker-path=/usr/bin/ld \
 // RUN:   %t/multi.pack -o %t/multi.fatbin 2>&1 | FileCheck %s --check-prefix=FATBIN
@@ -45,7 +47,9 @@
 // RUN: llvm-objdump --offloading %t/multi.fatbin | FileCheck %s --check-prefix=CONTAINER
 // CONTAINER: OFFLOADING IMAGE [0]:
 // CONTAINER: kind elf
-// CONTAINER: producer sycl
+// CONTAINER-NEXT: arch igca_20ca,igca_30r
+// CONTAINER-NEXT: triple spir64-unknown-unknown
+// CONTAINER-NEXT: producer sycl
 // CONTAINER-NOT: OFFLOADING IMAGE
 
 // A single IGCA target does not require ocloc.
@@ -76,7 +80,8 @@
 // RUN:   --sycl-post-link-options=-allow-device-image-dependencies \
 // RUN:   --linker-path=/usr/bin/ld %t/unresolved.pack -o %t/deps.fatbin
 // RUN: llvm-objdump --offloading %t/deps.fatbin | FileCheck %s --check-prefix=DEPS
-// DEPS: producer sycl
+// DEPS: arch igca_20ca
+// DEPS-NEXT: triple spir64-unknown-unknown
 // RUN: clang-linker-wrapper --dry-run --no-sycl-rdc --emit-fatbin-only \
 // RUN:   --sycl-allow-device-image-dependencies --linker-path=/usr/bin/ld \
 // RUN:   %t/unresolved.pack -o %t/deps.fatbin 2>&1 \
@@ -95,7 +100,7 @@
 // SPLIT-COUNT-2: ocloc-stub: concat {{.*}}.out {{.*}}.out -out {{.*}}.bin
 // SPLIT-NOT: ocloc-stub
 // RUN: llvm-objdump --offloading %t/split.fatbin | FileCheck %s --check-prefix=SPLIT-CONTAINER
-// SPLIT-CONTAINER-COUNT-2: producer sycl
+// SPLIT-CONTAINER-COUNT-2: arch igca_20ca,igca_30r
 // SPLIT-CONTAINER-NOT: OFFLOADING IMAGE
 
 // When the IGCA targets do not define the same kernels, the device images are
@@ -113,7 +118,10 @@
 // SLICES-NOT: ocloc-stub
 // RUN: llvm-objdump --offloading %t/slices.fatbin \
 // RUN:   | FileCheck %s --check-prefix=SLICES-CONTAINER
-// SLICES-CONTAINER-COUNT-2: producer sycl
+// SLICES-CONTAINER: OFFLOADING IMAGE [0]:
+// SLICES-CONTAINER: arch igca_30r
+// SLICES-CONTAINER: OFFLOADING IMAGE [1]:
+// SLICES-CONTAINER: arch igca_20ca,igca_30r
 // SLICES-CONTAINER-NOT: OFFLOADING IMAGE
 
 // The fallback and native bfloat16 device libraries are separate images which
@@ -154,6 +162,64 @@
 // RUN: llvm-strings %t/features.fatbin \
 // RUN:   | FileCheck %s --check-prefix=FEATURES-UNSUPPORTED
 // FEATURES-UNSUPPORTED-NOT: kernel_sg64
+
+// IGCA targets compiled ahead of time are combined with IGCA targets kept as
+// SPIR-V: `ocloc concat` combines the native binary with the SPIR-V, while the
+// kernels which the Intel GPU does not support are kept as SPIR-V only. Level
+// Zero selects the sub-module of an uber-module for the device, so the
+// uber-modules keep the runtime target of the IGCA targets and are not
+// restricted to the Intel GPU of their first sub-module.
+// RUN: llvm-offload-binary -o %t/mixed.pack \
+// RUN:   --image=file=%t/features.bc,triple=spir64-unknown-unknown,arch=igca_20ca,kind=sycl,code=xe-pvc \
+// RUN:   --image=file=%t/features.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl
+// RUN: clang-linker-wrapper --no-sycl-rdc --emit-fatbin-only --ocloc-path=%t \
+// RUN:   --linker-path=/usr/bin/ld %t/mixed.pack -o %t/mixed.fatbin 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=MIXED
+// MIXED: ocloc-stub: {{.*}}-device pvc
+// MIXED-NEXT: ocloc-stub: concat {{.*}}.out {{.*}}.spv -out {{.*}}.bin
+// MIXED-NOT: ocloc-stub
+// RUN: llvm-objdump --offloading %t/mixed.fatbin \
+// RUN:   | FileCheck %s --check-prefix=MIXED-CONTAINER
+// MIXED-CONTAINER-COUNT-2: arch igca_30r
+// MIXED-CONTAINER: arch igca_20ca,igca_30r
+// MIXED-CONTAINER-NOT: OFFLOADING IMAGE
+// RUN: llvm-strings %t/mixed.fatbin | FileCheck %s --check-prefix=MIXED-STRINGS \
+// RUN:   --implicit-check-not=compile_target
+// MIXED-STRINGS-NOT: spir64_gen
+
+// The device images of several IGCA targets kept as SPIR-V are concatenated
+// too.
+// RUN: llvm-offload-binary -o %t/spirv.pack \
+// RUN:   --image=file=%t/resolved.bc,triple=spir64-unknown-unknown,arch=igca_20ca,kind=sycl \
+// RUN:   --image=file=%t/resolved.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl
+// RUN: clang-linker-wrapper --no-sycl-rdc --emit-fatbin-only --ocloc-path=%t \
+// RUN:   --linker-path=/usr/bin/ld %t/spirv.pack -o %t/spirv.fatbin 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=SPIRV
+// SPIRV: ocloc-stub: concat {{.*}}.spv {{.*}}.spv -out {{.*}}.bin
+// SPIRV-NOT: ocloc-stub
+// RUN: llvm-strings %t/spirv.fatbin | FileCheck %s --check-prefix=SPIRV-TARGET
+// SPIRV-TARGET-NOT: spir64_gen
+
+// When several IGCA targets are combined, the bfloat16 device library is
+// linked into the device code of every target, so that all the sub-modules of
+// an uber-module define the same kernels. A target kept as SPIR-V uses the
+// fallback library.
+// RUN: llvm-offload-binary -o %t/bf16-mixed.pack \
+// RUN:   --image=file=%t/bf16.bc,triple=spir64-unknown-unknown,arch=igca_20ca,kind=sycl,code=xe-pvc \
+// RUN:   --image=file=%t/bf16.bc,triple=spir64-unknown-unknown,arch=igca_30r,kind=sycl
+// RUN: clang-linker-wrapper --dry-run --no-sycl-rdc --emit-fatbin-only \
+// RUN:   --ocloc-path=%t --sycl-device-library-location=%t/lib \
+// RUN:   --linker-path=/usr/bin/ld %t/bf16-mixed.pack -o %t/bf16-mixed.fatbin 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=BF16-MIXED --implicit-check-not=--device-lib-dir
+// BF16-MIXED-DAG: llvm-link"{{.*}}igca_20ca{{.*}}.bc {{.*}}libsycl-native-bfloat16.bc
+// BF16-MIXED-DAG: llvm-link"{{.*}}igca_30r{{.*}}.bc {{.*}}libsycl-fallback-bfloat16.bc
+// RUN: clang-linker-wrapper --no-sycl-rdc --emit-fatbin-only --ocloc-path=%t \
+// RUN:   --sycl-device-library-location=%t/lib --linker-path=/usr/bin/ld \
+// RUN:   %t/bf16-mixed.pack -o %t/bf16-mixed.fatbin
+// RUN: llvm-objdump --offloading %t/bf16-mixed.fatbin \
+// RUN:   | FileCheck %s --check-prefix=BF16-MIXED-CONTAINER
+// BF16-MIXED-CONTAINER: arch igca_20ca,igca_30r
+// BF16-MIXED-CONTAINER-NOT: OFFLOADING IMAGE
 
 //--- resolved.ll
 target triple = "spir64-unknown-unknown"
